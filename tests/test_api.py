@@ -469,3 +469,117 @@ class TestAgentCoreStatus:
         assert resp["statusCode"] == 200
         body = json.loads(resp["body"])
         assert "enabled" in body
+
+
+# ═══════════════════════════════════════════
+# Live VM Resize
+# ═══════════════════════════════════════════
+
+class TestResizeTenant:
+    """POST /tenants/{id}/resize — live vCPU/memory resize."""
+
+    def _prep(self, status="running", vcpu=2, mem_mb=4096):
+        """Set up tenant and host mocks."""
+        api.tenants_table = make_ddb_table()
+        api.hosts_table = make_ddb_table()
+        item = {"id": "t1", "status": status, "vcpu": vcpu, "mem_mb": mem_mb,
+                "host_id": "i-test", "vm_num": 1, "guest_ip": "172.16.1.2"}
+        api.tenants_table.get_item.return_value = {"Item": item}
+        api.hosts_table.get_item.return_value = {"Item": {
+            "instance_id": "i-test", "total_vcpu": 8, "total_mem_mb": 16384,
+            "used_vcpu": 2, "used_mem_mb": 4096, "status": "active",
+        }}
+        return item
+
+    @pytest.mark.unit
+    def test_resize_vcpu_success(self):
+        """Increase vCPU on running tenant."""
+        self._prep()
+        resp = api._resize_tenant("t1", api.tenants_table.get_item()["Item"],
+                                  json.dumps({"vcpu": 4}))
+        assert resp["statusCode"] == 200
+        body = json.loads(resp["body"])
+        assert body["vcpu"] == 4
+        assert body["mem_mb"] == 4096
+
+    @pytest.mark.unit
+    def test_resize_memory_success(self):
+        """Increase memory on running tenant."""
+        self._prep()
+        resp = api._resize_tenant("t1", api.tenants_table.get_item()["Item"],
+                                  json.dumps({"mem_mb": 8192}))
+        assert resp["statusCode"] == 200
+        body = json.loads(resp["body"])
+        assert body["mem_mb"] == 8192
+        assert body["vcpu"] == 2
+
+    @pytest.mark.unit
+    def test_resize_both_success(self):
+        """Increase both vCPU and memory."""
+        self._prep()
+        resp = api._resize_tenant("t1", api.tenants_table.get_item()["Item"],
+                                  json.dumps({"vcpu": 4, "mem_mb": 8192}))
+        assert resp["statusCode"] == 200
+        body = json.loads(resp["body"])
+        assert body["vcpu"] == 4
+        assert body["mem_mb"] == 8192
+
+    @pytest.mark.unit
+    def test_resize_decrease_rejected(self):
+        """Cannot decrease vCPU or memory."""
+        self._prep(vcpu=4, mem_mb=8192)
+        resp = api._resize_tenant("t1", api.tenants_table.get_item()["Item"],
+                                  json.dumps({"vcpu": 2}))
+        assert resp["statusCode"] == 400
+        assert "can only increase" in json.loads(resp["body"])["error"]
+
+    @pytest.mark.unit
+    def test_resize_not_running_rejected(self):
+        """Tenant must be running to resize."""
+        self._prep(status="stopped")
+        resp = api._resize_tenant("t1", api.tenants_table.get_item()["Item"],
+                                  json.dumps({"vcpu": 4}))
+        assert resp["statusCode"] == 409
+        assert "must be running" in json.loads(resp["body"])["error"]
+
+    @pytest.mark.unit
+    def test_resize_insufficient_capacity(self):
+        """Reject when host doesn't have room for delta."""
+        self._prep()
+        # Host nearly full: 15 of 16 vCPU used (with 2x overcommit = 16 allocatable)
+        api.hosts_table.get_item.return_value = {"Item": {
+            "instance_id": "i-test", "total_vcpu": 8, "total_mem_mb": 16384,
+            "used_vcpu": 15, "used_mem_mb": 4096, "status": "active",
+        }}
+        resp = api._resize_tenant("t1", api.tenants_table.get_item()["Item"],
+                                  json.dumps({"vcpu": 4}))  # needs 2 more, only 1 free
+        assert resp["statusCode"] == 409
+        assert "insufficient" in json.loads(resp["body"])["error"]
+
+    @pytest.mark.unit
+    def test_resize_no_change(self):
+        """Same values returns 200 with no-change message."""
+        self._prep()
+        resp = api._resize_tenant("t1", api.tenants_table.get_item()["Item"],
+                                  json.dumps({"vcpu": 2, "mem_mb": 4096}))
+        assert resp["statusCode"] == 200
+        assert "no change" in json.loads(resp["body"])["message"]
+
+    @pytest.mark.unit
+    def test_resize_missing_body(self):
+        """Missing body returns 400."""
+        self._prep()
+        resp = api._resize_tenant("t1", api.tenants_table.get_item()["Item"], None)
+        assert resp["statusCode"] == 400
+
+    @pytest.mark.unit
+    @pytest.mark.regression
+    def test_resize_route_accessible(self):
+        """POST /tenants/{id}/resize should be routable."""
+        self._prep()
+        resp = api.lambda_handler({
+            "httpMethod": "POST", "resource": "/tenants/{id}/{action}",
+            "pathParameters": {"id": "t1", "action": "resize"},
+            "body": json.dumps({"vcpu": 4}),
+        }, None)
+        assert resp["statusCode"] == 200

@@ -50,7 +50,7 @@ def lambda_handler(event, context):
             path_params["id"], event.get("queryStringParameters") or {}
         ),
         ("POST", "/tenants/{id}/{action}"): lambda: tenant_action(
-            path_params["id"], path_params["action"]
+            path_params["id"], path_params["action"], event.get("body")
         ),
         ("GET", "/tenants/{id}/{action}"): lambda: tenant_get_action(
             path_params["id"], path_params["action"]
@@ -237,7 +237,7 @@ def delete_tenant(tenant_id, query_params):
     return _resp(200, {"id": tenant_id, "status": "deleted"})
 
 
-def tenant_action(tenant_id, action):
+def tenant_action(tenant_id, action, body=None):
     item = tenants_table.get_item(Key={"id": tenant_id}).get("Item")
     if not item:
         return _resp(404, {"error": "tenant not found"})
@@ -325,6 +325,8 @@ def tenant_action(tenant_id, action):
             Payload=json.dumps({"tenant_id": tenant_id}).encode(),
         )
         return _resp(202, {"id": tenant_id, "action": "backup", "status": "started"})
+    elif action == "resize":
+        return _resize_tenant(tenant_id, item, body)
     else:
         return _resp(400, {"error": f"unknown action: {action}"})
 
@@ -412,6 +414,83 @@ def get_metrics(tenant_id):
     metrics = json.loads(metrics_raw) if isinstance(metrics_raw, str) else metrics_raw
     metrics["updated_at"] = item.get("metrics_updated_at", "")
     return _resp(200, {"tenant_id": tenant_id, "metrics": metrics})
+
+
+def _resize_tenant(tenant_id, item, body):
+    """Live-resize a running VM: hot-add vCPU, deflate balloon for memory."""
+    if not body:
+        return _resp(400, {"error": "missing body"})
+    body = json.loads(body) if isinstance(body, str) else body
+
+    if item.get("status") != "running":
+        return _resp(409, {"error": f"tenant must be running to resize (current: {item.get('status')})"})
+
+    new_vcpu = int(body.get("vcpu", item["vcpu"]))
+    new_mem = int(body.get("mem_mb", item["mem_mb"]))
+    cur_vcpu = int(item["vcpu"])
+    cur_mem = int(item["mem_mb"])
+
+    if new_vcpu < cur_vcpu or new_mem < cur_mem:
+        return _resp(400, {"error": "can only increase vcpu/mem_mb (Firecracker limitation)"})
+
+    if new_vcpu == cur_vcpu and new_mem == cur_mem:
+        return _resp(200, {"id": tenant_id, "vcpu": cur_vcpu, "mem_mb": cur_mem, "message": "no change"})
+
+    # Check host capacity for the delta
+    vcpu_delta = new_vcpu - cur_vcpu
+    mem_delta = new_mem - cur_mem
+    host_id = item["host_id"]
+    host = hosts_table.get_item(Key={"instance_id": host_id}).get("Item")
+    if not host:
+        return _resp(500, {"error": "host not found"})
+
+    allocatable_vcpu = int(int(host["total_vcpu"]) * CPU_OVERCOMMIT_RATIO)
+    free_vcpu = allocatable_vcpu - int(host["used_vcpu"])
+    allocatable_mem = int(int(host["total_mem_mb"]) * MEM_OVERCOMMIT_RATIO)
+    free_mem = allocatable_mem - int(host["used_mem_mb"])
+
+    if vcpu_delta > free_vcpu or mem_delta > free_mem:
+        return _resp(409, {"error": "insufficient host capacity", "free_vcpu": free_vcpu, "free_mem_mb": free_mem})
+
+    # Execute resize via SSM
+    vm_dir = f"/data/firecracker-vms/{tenant_id}"
+    cmds = []
+    if new_vcpu > cur_vcpu:
+        cmds.append(
+            f'curl -sf --unix-socket {vm_dir}/fc.sock -X PATCH http://localhost/machine-config '
+            f'-H "Content-Type: application/json" -d \'{{"vcpu_count":{new_vcpu}}}\''
+        )
+    if new_mem > cur_mem:
+        # Deflate balloon to 0 to give guest maximum memory
+        cmds.append(
+            f'curl -sf --unix-socket {vm_dir}/fc.sock -X PATCH http://localhost/balloon '
+            f'-H "Content-Type: application/json" -d \'{{"amount_mib":0}}\''
+        )
+    # Update vm.json on host
+    cmds.append(
+        f'jq --argjson v {new_vcpu} --argjson m {new_mem} '
+        f"'.vcpu=$v | .mem_mb=$m' {vm_dir}/vm.json > {vm_dir}/vm.json.tmp "
+        f"&& mv {vm_dir}/vm.json.tmp {vm_dir}/vm.json"
+    )
+
+    _ssm_run(host_id, " && ".join(cmds), timeout=30)
+
+    # Update DynamoDB tenant
+    tenants_table.update_item(
+        Key={"id": tenant_id},
+        UpdateExpression="SET vcpu = :v, mem_mb = :m, updated_at = :t",
+        ExpressionAttributeValues={":v": new_vcpu, ":m": new_mem, ":t": _now()},
+    )
+
+    # Update host capacity accounting
+    if vcpu_delta > 0 or mem_delta > 0:
+        hosts_table.update_item(
+            Key={"instance_id": host_id},
+            UpdateExpression="SET used_vcpu = used_vcpu + :v, used_mem_mb = used_mem_mb + :m",
+            ExpressionAttributeValues={":v": vcpu_delta, ":m": mem_delta},
+        )
+
+    return _resp(200, {"id": tenant_id, "status": "running", "vcpu": new_vcpu, "mem_mb": new_mem})
 
 
 # ========== Host Operations ==========
