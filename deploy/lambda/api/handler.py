@@ -399,7 +399,19 @@ def list_all_backups():
 def tenant_get_action(tenant_id, action):
     if action == "backups":
         return list_backups(tenant_id)
+    if action == "metrics":
+        return get_metrics(tenant_id)
     return _resp(400, {"error": f"unknown GET action: {action}"})
+
+
+def get_metrics(tenant_id):
+    item = tenants_table.get_item(Key={"id": tenant_id}).get("Item")
+    if not item:
+        return _resp(404, {"error": "tenant not found"})
+    metrics_raw = item.get("metrics", "{}")
+    metrics = json.loads(metrics_raw) if isinstance(metrics_raw, str) else metrics_raw
+    metrics["updated_at"] = item.get("metrics_updated_at", "")
+    return _resp(200, {"tenant_id": tenant_id, "metrics": metrics})
 
 
 # ========== Host Operations ==========

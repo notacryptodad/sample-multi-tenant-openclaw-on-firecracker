@@ -21,6 +21,7 @@ PORT = int(os.environ.get("OC_AGENT_PORT", "8899"))
 VM_DIR = "/data/firecracker-vms"
 GATEWAY_PORT = 18789
 TENANTS_TABLE = os.environ.get("TENANTS_TABLE", "")
+CLK_TCK = os.sysconf("SC_CLK_TCK")
 
 # Balloon config (from /etc/platform.env)
 BALLOON_ENABLED = os.environ.get("BALLOON_ENABLED", "false") == "true"
@@ -55,6 +56,10 @@ def _get_ddb():
                               config=BotoConfig(retries={"max_attempts": 2}))
     return _ddb
 
+
+# Per-VM metrics state (persists across poll cycles for delta calculations)
+_prev_cpu = {}   # {tenant_id: (timestamp, cpu_ticks)}
+_prev_net = {}   # {tenant_id: (timestamp, rx_bytes, tx_bytes)}
 
 _recovering = set()  # Track VMs being recovered to avoid duplicate launches
 
@@ -141,7 +146,8 @@ def _probe_all():
             except Exception:
                 pass
 
-        results[tenant_id] = {"vm_health": vm_health, "app_health": app_health, "guest_ip": guest_ip}
+        metrics = _collect_metrics(tenant_id, cfg) if vm_health == "up" else None
+        results[tenant_id] = {"vm_health": vm_health, "app_health": app_health, "guest_ip": guest_ip, "metrics": metrics}
 
     return results
 
@@ -169,6 +175,9 @@ def _write_ddb(results):
     table = _get_ddb().Table(TENANTS_TABLE)
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     for tid, info in results.items():
+        # Serialize metrics as JSON string for DDB storage
+        metrics_str = json.dumps(info.get("metrics")) if info.get("metrics") else None
+
         try:
             if info["vm_health"] == "up":
                 # Promote creating → running + read gateway token
@@ -181,6 +190,9 @@ def _write_ddb(results):
                     ":vh": info["vm_health"], ":ah": info["app_health"],
                     ":z": 0, ":t": now, ":tk": token,
                 }
+                if metrics_str:
+                    update_expr += ", metrics = :m, metrics_updated_at = :t"
+                    update_vals[":m"] = metrics_str
                 table.update_item(
                     Key={"id": tid},
                     UpdateExpression=update_expr,
@@ -198,14 +210,17 @@ def _write_ddb(results):
                     },
                 )
         except table.meta.client.exceptions.ConditionalCheckFailedException:
-            # Not in creating status, just update health
+            # Not in creating status, just update health + metrics
             try:
+                expr = "SET vm_health = :vh, app_health = :ah, last_health_check = :t"
+                vals = {":vh": info["vm_health"], ":ah": info["app_health"], ":t": now}
+                if metrics_str:
+                    expr += ", metrics = :m, metrics_updated_at = :t"
+                    vals[":m"] = metrics_str
                 table.update_item(
                     Key={"id": tid},
-                    UpdateExpression="SET vm_health = :vh, app_health = :ah, last_health_check = :t",
-                    ExpressionAttributeValues={
-                        ":vh": info["vm_health"], ":ah": info["app_health"], ":t": now,
-                    },
+                    UpdateExpression=expr,
+                    ExpressionAttributeValues=vals,
                 )
             except Exception as e:
                 print(f"ddb update {tid}: {e}")
@@ -314,6 +329,104 @@ def _adjust_balloons(probe_results):
             if current_balloon_mib > 0:
                 _set_balloon_target(sock_file, 0)
                 print(f"balloon deflate {tid}: {current_balloon_mib}→0MB (host_avail={host_available}MB)")
+
+
+def _collect_cpu(tenant_id, sock_file):
+    """CPU utilization % from Firecracker process stats."""
+    try:
+        r = subprocess.run(["pgrep", "-f", f"api-sock {sock_file}"],
+                           capture_output=True, text=True, timeout=5)
+        pid = r.stdout.strip().split('\n')[0]
+        if not pid:
+            return None
+        with open(f"/proc/{pid}/stat") as f:
+            fields = f.read().split()
+        utime, stime = int(fields[13]), int(fields[14])
+        total = utime + stime
+        now = time.time()
+        prev = _prev_cpu.get(tenant_id)
+        _prev_cpu[tenant_id] = (now, total)
+        if prev is None:
+            return None
+        dt = now - prev[0]
+        if dt <= 0:
+            return None
+        cpu_pct = round(((total - prev[1]) / CLK_TCK) / dt * 100, 1)
+        return min(cpu_pct, 100.0)
+    except Exception:
+        return None
+
+
+def _collect_mem(sock_file, vm_mem_mb):
+    """Memory usage from balloon stats."""
+    stats = _get_balloon_stats(sock_file)
+    if not stats:
+        return None
+    s = stats.get("stats", {})
+    available_mb = s.get("available_memory", 0) // (1024 * 1024)
+    total_mb = s.get("total_memory", 0) // (1024 * 1024) or vm_mem_mb
+    used_mb = total_mb - available_mb
+    return {"used_mb": used_mb, "total_mb": total_mb, "available_mb": available_mb,
+            "balloon_mib": stats.get("actual_mib", 0)}
+
+
+def _collect_net(tenant_id, vm_num):
+    """Network stats from TAP device."""
+    tap = f"tap-vm{vm_num}"
+    base = f"/sys/class/net/{tap}/statistics"
+    try:
+        def _read(f):
+            with open(f"{base}/{f}") as fh:
+                return int(fh.read().strip())
+        rx_bytes = _read("rx_bytes")
+        tx_bytes = _read("tx_bytes")
+        rx_packets = _read("rx_packets")
+        tx_packets = _read("tx_packets")
+
+        now = time.time()
+        prev = _prev_net.get(tenant_id)
+        _prev_net[tenant_id] = (now, rx_bytes, tx_bytes)
+
+        rx_rate = 0
+        tx_rate = 0
+        if prev:
+            dt = now - prev[0]
+            if dt > 0:
+                rx_rate = round((rx_bytes - prev[1]) / dt / 1024, 1)
+                tx_rate = round((tx_bytes - prev[2]) / dt / 1024, 1)
+
+        return {
+            "rx_bytes": rx_bytes, "tx_bytes": tx_bytes,
+            "rx_packets": rx_packets, "tx_packets": tx_packets,
+            "rx_rate_kbps": max(rx_rate, 0), "tx_rate_kbps": max(tx_rate, 0),
+        }
+    except Exception:
+        return None
+
+
+def _collect_disk(tenant_id):
+    """Disk usage from VM directory."""
+    vm_dir = os.path.join(VM_DIR, tenant_id)
+    try:
+        r = subprocess.run(["du", "-sb", vm_dir], capture_output=True, text=True, timeout=5)
+        total_bytes = int(r.stdout.split()[0]) if r.returncode == 0 else 0
+        return {"used_bytes": total_bytes}
+    except Exception:
+        return None
+
+
+def _collect_metrics(tenant_id, cfg):
+    """Collect all metrics for a running VM."""
+    sock_file = os.path.join(VM_DIR, tenant_id, "fc.sock")
+    vm_num = cfg.get("vm_num", 1)
+    vm_mem_mb = cfg.get("mem_mb", 4096)
+
+    cpu_pct = _collect_cpu(tenant_id, sock_file)
+    mem = _collect_mem(sock_file, vm_mem_mb)
+    net = _collect_net(tenant_id, vm_num)
+    disk = _collect_disk(tenant_id)
+
+    return {"cpu_pct": cpu_pct, "mem": mem, "net": net, "disk": disk}
 
 
 def _poll_loop():
