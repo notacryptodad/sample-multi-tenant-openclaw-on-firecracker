@@ -179,12 +179,12 @@
           <thead>
             <tr>
               <th>ID</th><th>Name</th><th>Status</th><th>vCPU</th><th>Mem (MB)</th><th>Guest IP</th>
-              <th>Port</th><th>Host ID</th><th>Rootfs</th><th>VM Health</th><th>Gateway</th><th>Actions</th>
+              <th>Port</th><th>Host ID</th><th>Rootfs</th><th>VM Health</th><th>Gateway</th><th>Metrics</th><th>Actions</th>
             </tr>
           </thead>
           <tbody>
             <template x-if="filteredTenants.length === 0 && !loadingTenants">
-              <tr><td colspan="11" class="empty">No tenants</td></tr>
+              <tr><td colspan="12" class="empty">No tenants</td></tr>
             </template>
             <template x-for="t in filteredTenants" :key="t.id">
               <tr>
@@ -199,6 +199,15 @@
                 <td style="font-size:11px;color:var(--gray)" x-text="t.rootfs_version||'-'"></td>
                 <td><span class="health-dot" :class="healthClass(t.vm_health, t.status)"></span></td>
                 <td><span class="health-dot" :class="healthClass(t.app_health, t.status)"></span></td>
+                <td>
+                  <template x-if="t.metrics && t.status==='running'">
+                    <span class="metrics-mini" x-data="{m: JSON.parse(t.metrics)}">
+                      <span :style="'color:'+cpuColor(m.cpu_pct)" x-text="m.cpu_pct != null ? m.cpu_pct+'%' : '-'"></span>
+                      <span style="color:var(--gray)">|</span>
+                      <span x-text="m.mem ? m.mem.used_mb+'MB' : '-'"></span>
+                    </span>
+                  </template>
+                </td>
                 <td>
                   <div class="act-group">
                     <button class="btn-act" title="oc-connect.sh command" @click="copyCmd('./scripts/oc-connect.sh '+t.id)"><svg class="icon s13"><use href="#i-terminal"/></svg></button>
@@ -663,6 +672,10 @@ function app() {
     },
     memBarClass(h) {
       return h.used_mem_mb > h.total_mem_mb ? 'bar-mem-over' : 'bar-mem';
+    },
+    cpuColor(pct) {
+      if (pct == null) return 'var(--gray)';
+      return pct > 80 ? 'var(--red, #f55)' : pct > 60 ? '#fa0' : 'var(--green, #0f8)';
     },
     healthClass(v, status) {
       // Only running tenants have meaningful live health; others show grey.
